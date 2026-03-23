@@ -12,10 +12,15 @@ logger = logging.getLogger(__name__)
 
 def main():
     print("=" * 60)
-    print("Initializing Database - Stateless OTP Auth System")
+    print("Initializing Database - OTP Auth System")
     print("=" * 60)
     
     try:
+        # Drop all tables first (clean slate)
+        from app.models import Base
+        Base.metadata.drop_all(bind=engine)
+        print("✓ Dropped existing tables")
+        
         # Initialize database
         init_db()
         print("✓ Database tables created successfully")

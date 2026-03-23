@@ -1,5 +1,5 @@
 """
-Simple test script to verify the server is working
+ test script to verify the server is working
 """
 
 import urllib.request
@@ -13,7 +13,7 @@ def test_health():
             print(f"✓ Health check passed: {data}")
             return True
     except Exception as e:
-        print(f"❌ Health check failed: {e}")
+        print(f" Health check failed: {e}")
         return False
 
 def test_root():
@@ -24,7 +24,7 @@ def test_root():
             print(f"✓ Root endpoint: {data}")
             return True
     except Exception as e:
-        print(f"❌ Root endpoint failed: {e}")
+        print(f" Root endpoint failed: {e}")
         return False
 
 def test_docs():
@@ -34,7 +34,7 @@ def test_docs():
             print(f"✓ Docs endpoint available")
             return True
     except Exception as e:
-        print(f"❌ Docs endpoint failed: {e}")
+        print(f" Docs endpoint failed: {e}")
         return False
 
 if __name__ == "__main__":
@@ -46,8 +46,8 @@ if __name__ == "__main__":
     health_ok = test_health()
     
     if not health_ok:
-        print("\n❌ Server is not running or health check failed!")
-        print("Please start the server in another terminal with:")
+        print("\n Server is not running or health check failed!")
+
         print("  uvicorn app.main:app --reload")
         exit(1)
     

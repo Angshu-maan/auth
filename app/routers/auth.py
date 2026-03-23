@@ -1,34 +1,42 @@
-from fastapi import APIRouter, Depends, HTTPException, status, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, status, Request
 from sqlalchemy.orm import Session
 from datetime import datetime, timedelta
 import uuid
 
 from app.database import get_db
 from app.models import User, Device, Session as UserSession
-from app.schemas import OTPRequest, OTPVerify, APIResponse, LogoutAllRequest
-from app.auth.otp_handler import otp_manager, send_sms, get_or_create_user
-from app.auth.jwt_handler import token_manager, set_refresh_token_cookie, clear_refresh_token_cookie
+from app.schemas import (
+    OTPRequest, OTPResponse, OTPVerify, LoginResponse,
+    RenewTokenRequest, TokenResponse, APIResponse
+)
+from app.auth.otp_handler import (
+    otp_manager, send_sms, get_or_create_user, get_or_create_device,
+    generate_device_fingerprint, pending_auth
+)
+from app.auth.jwt_handler import token_manager
 from app.auth.dependencies import get_current_user
-from app.utils.security import get_device_info
 import logging
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/auth", tags=["authentication"])
 
-@router.post("/send-otp", response_model=APIResponse)
+@router.post("/send-otp", response_model=OTPResponse)
 async def send_otp(
     request: OTPRequest,
     db: Session = Depends(get_db)
 ):
-    """Send OTP to user's phone"""
+    """
+    Step 1: Send OTP and get client ID
+    Client must store this client_id in memory
+    """
+    print(f"\n📱 SEND OTP REQUEST - Phone: {request.phone}")
+    
+    # Get or create user
     user = get_or_create_user(db, request.phone)
     
-    # Generate OTP
-    otp_code = otp_manager.generate_otp()
-    
-    # Store OTP in memory/Redis (no database)
-    otp_manager.store_otp(request.phone, otp_code, request.purpose)
+    # Create authentication session with client ID
+    client_id, otp_code = otp_manager.create_auth_session(request.phone)
     
     # Send OTP via SMS
     sent = send_sms(request.phone, otp_code)
@@ -38,242 +46,274 @@ async def send_otp(
             detail="Failed to send OTP"
         )
     
-    return APIResponse(
+    return OTPResponse(
         success=True,
         message="OTP sent successfully",
-        data={"user_id": user.id, "phone": request.phone}
+        client_id=client_id
     )
 
-@router.post("/verify-otp")
-async def verify_otp_and_login(
-    request: OTPVerify,
-    response: Response,
+
+    
+
+
+
+@router.post("/renew", response_model=TokenResponse)
+async def renew_token(
+    request: RenewTokenRequest,
     http_request: Request,
     db: Session = Depends(get_db)
 ):
-    """Verify OTP and create tokens"""
-    # Get user
-    user = db.query(User).filter(User.phone == request.phone).first()
-    if not user:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="User not found"
-        )
+    """
+    Step 3: Renew expired token using device fingerprint
+    Client sends client_id and fingerprint to get new token
+    """
+    print(f"\n🔄 RENEW TOKEN REQUEST")
+    print(f"  Client ID: {request.client_id}")
+    print(f"  Fingerprint: {request.fingerprint[:16]}...")
     
-    # Verify OTP
-    if not otp_manager.verify_otp(request.phone, request.otp_code, "login"):
+    # Find active session by client_id
+    session = db.query(UserSession).filter(
+        UserSession.client_id == request.client_id,
+        UserSession.is_active == True
+    ).first()
+    
+    if not session:
+        print(f"❌ No active session found for client_id: {request.client_id}")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or expired OTP"
+            detail="Invalid session. Please login again."
         )
     
-    # Mark user as verified
-    if not user.is_verified:
-        user.is_verified = True
-        db.commit()
+    # Get device
+    device = db.query(Device).filter(Device.id == session.device_id).first()
+    if not device or not device.is_active:
+        print(f"❌ Device not found or inactive")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Device not found or revoked"
+        )
     
-    # Create device
-    device_info = get_device_info(
-        http_request.headers.get("user-agent", ""),
-        http_request.client.host if http_request.client else "unknown"
-    )
+    # Verify fingerprint matches
+    user_agent = http_request.headers.get("user-agent", "")
+    ip_address = http_request.client.host if http_request.client else "unknown"
+    current_fingerprint = generate_device_fingerprint(user_agent, ip_address)
     
-    device = Device(
-        user_id=user.id,
-        device_id=str(uuid.uuid4()),
-        device_name=request.device_name,
-        device_type=request.device_type,
-        browser=device_info["browser"],
-        os=device_info["os"],
-        ip_address=device_info["ip_address"],
-        user_agent=device_info["user_agent"]
-    )
-    db.add(device)
-    db.commit()
-    db.refresh(device)
+    print(f"  Stored fingerprint: {device.fingerprint_hash[:16]}...")
+    print(f"  Current fingerprint: {current_fingerprint[:16]}...")
     
-    # Create session
-    session = UserSession(
-        user_id=user.id,
-        device_id=device.id,
-        session_id=str(uuid.uuid4()),
-        expires_at=datetime.utcnow() + timedelta(days=7),
-        is_active=True
-    )
-    db.add(session)
-    db.commit()
+    if device.fingerprint_hash != current_fingerprint:
+        print(f"❌ Fingerprint mismatch!")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Device fingerprint mismatch. Please login again."
+        )
     
-    # Create tokens
-    access_token = token_manager.create_access_token(
+    # Check if token expired
+    if session.access_token_expires > datetime.utcnow():
+        print(f"⚠️ Token still valid until {session.access_token_expires}")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Token still valid. No renewal needed."
+        )
+    
+    print(f"✅ Token expired, renewing...")
+    
+    # Revoke old token
+    if session.access_token:
+        token_manager.revoke_token(session.access_token)
+    
+    # Create new access token
+    new_access_token = token_manager.create_access_token(
         data={
-            "sub": str(user.id),
+            "sub": str(session.user_id),
             "device_id": device.device_id,
-            "session_id": session.session_id
+            "session_id": session.id,
+            "client_id": request.client_id,
+            "fingerprint": device.fingerprint_hash
         }
     )
     
-    refresh_token = token_manager.create_refresh_token(
-        data={
-            "sub": str(user.id),
-            "device_id": device.device_id,
-            "session_id": session.session_id
-        }
-    )
-    
-    # Set refresh token in HTTP-only cookie
-    set_refresh_token_cookie(response, refresh_token)
-    
-    # Update last login
-    user.last_login = datetime.utcnow()
+    # Update session
+    session.access_token = new_access_token
+    session.access_token_expires = datetime.utcnow() + timedelta(minutes=15)
+    device.last_active = datetime.utcnow()
     db.commit()
     
-    # Return only access token
-    return {
-        "access_token": access_token,
-        "token_type": "bearer",
-        "expires_in": 900
-    }
-
-@router.post("/refresh")
-async def refresh_access_token(
-    request: Request,
-    response: Response,
-    db: Session = Depends(get_db)
-):
-    """Refresh access token using refresh token from cookie"""
-    # Get refresh token from cookie
-    refresh_token = request.cookies.get("refresh_token")
-    if not refresh_token:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Refresh token not found"
-        )
+    print(f"✅ New access token created: {new_access_token[:50]}...")
     
-    try:
-        # Verify refresh token
-        payload = token_manager.verify_token(refresh_token, "refresh")
-        
-        user_id = payload.get("sub")
-        device_id = payload.get("device_id")
-        session_id = payload.get("session_id")
-        
-        # Verify user exists
-        user = db.query(User).filter(User.id == user_id, User.is_active == True).first()
-        if not user:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="User not found or inactive"
-            )
-        
-        # Verify device exists and is active
-        device = db.query(Device).filter(
-            Device.device_id == device_id,
-            Device.is_active == True
-        ).first()
-        
-        if not device:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Device not found or revoked"
-            )
-        
-        # Create new tokens
-        new_access_token = token_manager.create_access_token(
-            data={
-                "sub": user_id,
-                "device_id": device_id,
-                "session_id": session_id
-            }
-        )
-        
-        new_refresh_token = token_manager.create_refresh_token(
-            data={
-                "sub": user_id,
-                "device_id": device_id,
-                "session_id": session_id
-            }
-        )
-        
-        # Update cookie with new refresh token
-        set_refresh_token_cookie(response, new_refresh_token)
-        
-        return {
-            "access_token": new_access_token,
-            "token_type": "bearer",
-            "expires_in": 900
-        }
-        
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Refresh error: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid refresh token"
-        )
+    return TokenResponse(
+        access_token=new_access_token,
+        expires_in=900
+    )
 
-@router.post("/logout")
+@router.post("/logout", response_model=APIResponse)
 async def logout(
     request: Request,
-    response: Response,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """Logout current device"""
+    """Logout current session"""
+    print(f"\n🚪 LOGOUT REQUEST - User: {current_user.id}")
+    
     # Get token from header
     auth_header = request.headers.get("Authorization")
     if auth_header and auth_header.startswith("Bearer "):
         token = auth_header.split(" ")[1]
         
-        # Revoke token
-        token_manager.revoke_token(token)
+        # Find session by token
+        session = db.query(UserSession).filter(
+            UserSession.access_token == token
+        ).first()
         
-        # Deactivate session
-        session_id = request.headers.get("X-Session-ID")
-        if session_id:
-            session = db.query(UserSession).filter(
-                UserSession.session_id == session_id
-            ).first()
-            if session:
-                session.is_active = False
-                session.terminated_at = datetime.utcnow()
-                db.commit()
-    
-    # Clear refresh token cookie
-    clear_refresh_token_cookie(response)
+        if session:
+            # Revoke token
+            token_manager.revoke_token(token)
+            
+            # Deactivate session
+            session.is_active = False
+            session.terminated_at = datetime.utcnow()
+            db.commit()
+            print(f"✅ Session {session.id} deactivated")
     
     return APIResponse(
         success=True,
         message="Logged out successfully"
     )
 
-@router.post("/logout-all")
+@router.post("/logout-all", response_model=APIResponse)
 async def logout_all_devices(
-    request: Request,
-    response: Response,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
     """Logout from all devices"""
-    # Revoke all tokens for this user
-    token_manager.revoke_all_user_tokens(str(current_user.id))
+    print(f"\n🚪 LOGOUT ALL - User: {current_user.id}")
     
-    # Deactivate all sessions
+    # Get all active sessions
     sessions = db.query(UserSession).filter(
         UserSession.user_id == current_user.id,
         UserSession.is_active == True
     ).all()
     
+    revoked_count = 0
     for session in sessions:
+        if session.access_token:
+            token_manager.revoke_token(session.access_token)
         session.is_active = False
         session.terminated_at = datetime.utcnow()
+        revoked_count += 1
     
     db.commit()
     
-    # Clear current refresh token cookie
-    clear_refresh_token_cookie(response)
+    print(f"✅ Revoked {revoked_count} sessions")
     
     return APIResponse(
         success=True,
-        message="Logged out from all devices"
+        message=f"Logged out from {revoked_count} devices"
+    )
+
+
+@router.post("/verify-otp", response_model=LoginResponse)
+async def verify_otp_and_login(
+    request: OTPVerify,
+    http_request: Request,
+    db: Session = Depends(get_db)
+):
+    """Step 2: Verify OTP with client ID and login"""
+    
+    print(f"\n🔐 VERIFY OTP REQUEST")
+    print(f"  Client ID: {request.client_id}")
+    print(f"  Phone: {request.phone}")
+    print(f"  OTP: {request.otp_code}")
+    
+    # Check pending authentication
+    pending = otp_manager.get_pending_auth(request.client_id)
+    if not pending:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid or expired client ID. Please request a new OTP."
+        )
+    
+    # Verify OTP
+    is_valid = otp_manager.verify_otp(request.client_id, request.phone, request.otp_code)
+    if not is_valid:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired OTP"
+        )
+    
+    # Get user
+    user = get_or_create_user(db, request.phone)
+    
+    # Mark user as verified
+    if not user.is_verified:
+        user.is_verified = True
+        db.commit()
+    
+    # Get device info
+    user_agent = http_request.headers.get("user-agent", "")
+    ip_address = http_request.client.host if http_request.client else "unknown"
+    
+    # Create or get device
+    device = get_or_create_device(
+        db, user.id, request.device_name, request.device_type,
+        user_agent, ip_address
+    )
+    
+    # CRITICAL: Check if session already exists for this client_id
+    existing_session = db.query(UserSession).filter(
+        UserSession.client_id == request.client_id
+    ).first()
+    
+    if existing_session:
+        # Update existing session
+        session = existing_session
+        session.device_id = device.id
+        session.is_active = True
+        session.access_token_expires = datetime.utcnow() + timedelta(minutes=15)
+        logger.info(f"Updating existing session {session.id}")
+    else:
+        # Create new session
+        session = UserSession(
+            user_id=user.id,
+            device_id=device.id,
+            client_id=request.client_id,
+            access_token_expires=datetime.utcnow() + timedelta(minutes=15),
+            is_active=True
+        )
+        db.add(session)
+        logger.info(f"Creating new session for client_id: {request.client_id}")
+    
+    db.commit()
+    db.refresh(session)
+    
+    # Create access token
+    access_token = token_manager.create_access_token(
+        data={
+            "sub": str(user.id),
+            "device_id": device.device_id,
+            "session_id": session.id,
+            "client_id": request.client_id,
+            "fingerprint": device.fingerprint_hash
+        }
+    )
+    
+    # Store access token in session
+    session.access_token = access_token
+    db.commit()
+    
+    # Update last login and activity
+    user.last_login = datetime.utcnow()
+    device.last_active = datetime.utcnow()
+    db.commit()
+    
+    # Clear pending authentication
+    otp_manager.clear_pending_auth(request.client_id)
+    
+    print(f"✅ Login successful! Session ID: {session.id}")
+    print(f"✅ Access token created: {access_token[:50]}...")
+    
+    return LoginResponse(
+        access_token=access_token,
+        expires_in=900,
+        client_id=request.client_id
     )

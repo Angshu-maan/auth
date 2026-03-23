@@ -35,5 +35,5 @@ if missing_files:
     sys.exit(1)
 else:
     print("\n✓ All required files found!")
-    print("\nYou can now start the server with:")
+
     print("uvicorn app.main:app --reload")

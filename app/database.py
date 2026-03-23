@@ -28,6 +28,11 @@ def get_db() -> Generator[Session, None, None]:
     finally:
         db.close()
 
+
+
+
+
+
 def init_db():
     """Initialize database - create all tables"""
     try:

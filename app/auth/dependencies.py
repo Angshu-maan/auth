@@ -17,97 +17,110 @@ async def get_current_user(
     credentials: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db)
 ) -> User:
-    """Get current user from stateless token"""
-    token = None
-    if credentials:
-        token = credentials.credentials
+    """Get current user from access token"""
     
-    if not token:
+    # Get token from Authorization header
+    if not credentials:
+        logger.warning("No authorization credentials provided")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Not authenticated",
+            detail="Not authenticated - No token provided",
+            headers={"WWW-Authenticate": "Bearer"},
         )
     
+    token = credentials.credentials
+    logger.info(f"Validating token: {token[:50]}...")
+    
     try:
-        # Verify JWT token
-        payload = token_manager.verify_token(token, "access")
+        # Decode and verify token
+        payload = token_manager.decode_token(token)
+        logger.info(f"Token payload: {payload}")
         
+        # Check token type
+        if payload.get("type") != "access":
+            logger.warning(f"Invalid token type: {payload.get('type')}")
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid token type",
+            )
+        
+        # Extract claims
         user_id = payload.get("sub")
         device_id = payload.get("device_id")
         session_id = payload.get("session_id")
-        jti = payload.get("jti")
         
         if not user_id:
+            logger.warning("No user_id in token")
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid token payload",
+                detail="Invalid token payload - missing user_id",
             )
         
-        # Check if token is revoked
-        if token_manager.is_token_revoked(jti, user_id):
+        # Find session by token
+        session = db.query(UserSession).filter(
+            UserSession.access_token == token,
+            UserSession.is_active == True
+        ).first()
+        
+        if not session:
+            logger.warning(f"No active session found for token")
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Token has been revoked",
+                detail="Session not found or inactive",
+            )
+        
+        # Check if token is expired
+        if session.access_token_expires < datetime.utcnow():
+            logger.warning(f"Token expired at {session.access_token_expires}")
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Token has expired",
             )
         
         # Get user
         user = db.query(User).filter(User.id == user_id, User.is_active == True).first()
         if not user:
+            logger.warning(f"User {user_id} not found or inactive")
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="User not found or inactive",
             )
         
-        # Verify device exists and is active
-        device = db.query(Device).filter(
-            Device.device_id == device_id,
-            Device.is_active == True
-        ).first()
-        
+        # Get device
+        device = db.query(Device).filter(Device.device_id == device_id).first()
         if not device:
+            logger.warning(f"Device {device_id} not found")
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Device not found or revoked",
+                detail="Device not found",
             )
         
-        # Verify session exists and is active
-        if session_id:
-            session = db.query(UserSession).filter(
-                UserSession.session_id == session_id,
-                UserSession.is_active == True
-            ).first()
-            
-            if not session:
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="Session not found or inactive",
-                )
-            
-            # Update session expiry
-            session.expires_at = datetime.utcnow() + timedelta(days=7)
+        # Check if device is active
+        if not device.is_active:
+            logger.warning(f"Device {device_id} is inactive")
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Device has been revoked",
+            )
         
-        # Update device last active
+        # Update last active
         device.last_active = datetime.utcnow()
+        
+        # Extend session expiry if within 5 minutes
+        if session.access_token_expires - datetime.utcnow() < timedelta(minutes=5):
+            session.access_token_expires = datetime.utcnow() + timedelta(minutes=15)
+            logger.info(f"Extended session expiry to {session.access_token_expires}")
+        
         db.commit()
         
+        logger.info(f"✅ User {user.id} authenticated successfully")
         return user
         
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Authentication error: {e}")
+        logger.error(f"Authentication error: {e}", exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid authentication credentials",
+            detail=f"Invalid authentication credentials: {str(e)}",
         )
-
-async def get_current_user_optional(
-    request: Request,
-    credentials: HTTPAuthorizationCredentials = Depends(security),
-    db: Session = Depends(get_db)
-) -> Optional[User]:
-    """Get current user if authenticated, otherwise return None"""
-    try:
-        return await get_current_user(request, credentials, db)
-    except HTTPException:
-        return None

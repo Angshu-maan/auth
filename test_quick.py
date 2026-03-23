@@ -10,11 +10,11 @@ def test_health():
         print(f"Response: {response.json()}")
         return response.status_code == 200
     except requests.exceptions.ConnectionError:
-        print("❌ Server is not running. Please start the server first.")
+        print(" Server is not running. Please start the server first.")
         print("   Run: uvicorn app.main:app --reload")
         return False
     except Exception as e:
-        print(f"❌ Error: {e}")
+        print(f" Error: {e}")
         return False
 
 def test_root():
@@ -24,7 +24,7 @@ def test_root():
         print(f"Root endpoint: {response.json()}")
         return True
     except Exception as e:
-        print(f"❌ Root endpoint error: {e}")
+        print(f" Root endpoint error: {e}")
         return False
 
 def test_send_otp():
@@ -37,7 +37,7 @@ def test_send_otp():
         print(f"Send OTP response: {response.json()}")
         return response.status_code == 200
     except Exception as e:
-        print(f"❌ Send OTP error: {e}")
+        print(f" Send OTP error: {e}")
         return False
 
 if __name__ == "__main__":
@@ -48,7 +48,7 @@ if __name__ == "__main__":
     # Test 1: Health check
     print("\n1. Testing Health Check...")
     if not test_health():
-        print("\n❌ Server is not running!")
+        print("\n Server is not running!")
         print("Please start the server with:")
         print("  uvicorn app.main:app --reload")
         sys.exit(1)

@@ -28,11 +28,12 @@ class Device(Base):
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     device_id = Column(String(255), unique=True, nullable=False, default=lambda: str(uuid.uuid4()))
     device_name = Column(String(255))
-    device_type = Column(String(50))
+    device_type = Column(String(50))  # mobile, web, tablet
     browser = Column(String(255))
     os = Column(String(255))
     ip_address = Column(String(45))
     user_agent = Column(Text)
+    fingerprint_hash = Column(String(255), unique=True, nullable=False)  # Device fingerprint
     is_active = Column(Boolean, default=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     last_active = Column(DateTime, default=datetime.utcnow)
@@ -46,10 +47,11 @@ class Session(Base):
     
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
-    session_id = Column(String(255), unique=True, nullable=False, default=lambda: str(uuid.uuid4()))
-    device_id = Column(Integer, ForeignKey("devices.id", ondelete="CASCADE"))
+    device_id = Column(Integer, ForeignKey("devices.id", ondelete="CASCADE"), nullable=False)
+    client_id = Column(String(255), unique=True, nullable=False, default=lambda: str(uuid.uuid4()))
+    access_token = Column(String(500), unique=True)
+    access_token_expires = Column(DateTime, nullable=False)
     is_active = Column(Boolean, default=True)
-    expires_at = Column(DateTime, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
     terminated_at = Column(DateTime, nullable=True)
     
